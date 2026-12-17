@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+pydantic
+sqlalchemy
+httpx
+pillow
+numpy
+opencv-python-headless
+torch
+torchvision
+pytest
+scikit-learn
+matplotlib
+python-multipart

@@ -1,0 +1,9 @@
+{
+  "csv": "/content/AgroDiseaseAI_remote_bundle_v2/datasets/plantvillage/splits/test.csv",
+  "rows_validated": 5429,
+  "missing_paths": [],
+  "corrupted_images": [],
+  "unreadable_images": [],
+  "label_errors": [],
+  "valid": true
+}

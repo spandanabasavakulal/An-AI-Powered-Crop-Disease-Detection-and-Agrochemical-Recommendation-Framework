@@ -1,0 +1,103 @@
+{
+  "architecture": "EfficientNet-B0",
+  "weights": "IMAGENET1K_V1",
+  "num_classes": 38,
+  "class_names": [
+    "Apple___Apple_scab",
+    "Apple___Black_rot",
+    "Apple___Cedar_apple_rust",
+    "Apple___healthy",
+    "Blueberry___healthy",
+    "Cherry_(including_sour)___healthy",
+    "Cherry_(including_sour)___Powdery_mildew",
+    "Corn_(maize)___Cercospora_leaf_spot Gray_leaf_spot",
+    "Corn_(maize)___Common_rust_",
+    "Corn_(maize)___healthy",
+    "Corn_(maize)___Northern_Leaf_Blight",
+    "Grape___Black_rot",
+    "Grape___Esca_(Black_Measles)",
+    "Grape___healthy",
+    "Grape___Leaf_blight_(Isariopsis_Leaf_Spot)",
+    "Orange___Haunglongbing_(Citrus_greening)",
+    "Peach___Bacterial_spot",
+    "Peach___healthy",
+    "Pepper,_bell___Bacterial_spot",
+    "Pepper,_bell___healthy",
+    "Potato___Early_blight",
+    "Potato___healthy",
+    "Potato___Late_blight",
+    "Raspberry___healthy",
+    "Soybean___healthy",
+    "Squash___Powdery_mildew",
+    "Strawberry___healthy",
+    "Strawberry___Leaf_scorch",
+    "Tomato___Bacterial_spot",
+    "Tomato___Early_blight",
+    "Tomato___healthy",
+    "Tomato___Late_blight",
+    "Tomato___Leaf_Mold",
+    "Tomato___Septoria_leaf_spot",
+    "Tomato___Spider_mites Two-spotted_spider_mite",
+    "Tomato___Target_Spot",
+    "Tomato___Tomato_mosaic_virus",
+    "Tomato___Tomato_Yellow_Leaf_Curl_Virus"
+  ],
+  "dataset_root": "/content/AgroDiseaseAI_remote_bundle_v2/datasets/plantvillage/PlantVillage-Dataset",
+  "split_dir": "/content/AgroDiseaseAI_remote_bundle_v2/datasets/plantvillage/splits",
+  "input_size": [
+    224,
+    224
+  ],
+  "normalization_mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "normalization_std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "training_augmentation": [
+    "RandomResizedCrop(224, scale=(0.8, 1.0))",
+    "RandomHorizontalFlip(0.5)",
+    "RandomRotation(15)"
+  ],
+  "validation_transform": "Resize(224,224), ToTensor, ImageNet Normalize; no augmentation",
+  "stages": {
+    "feature_extraction": {
+      "features_trainable": false,
+      "classifier_trainable": true,
+      "head_learning_rate": 0.001
+    },
+    "fine_tuning": {
+      "unfrozen_final_feature_blocks": 2,
+      "feature_learning_rate": 0.0001,
+      "head_learning_rate": 0.001
+    }
+  },
+  "optimizer": "AdamW",
+  "weight_decay": 0.0001,
+  "loss": "CrossEntropyLoss",
+  "batch_size": 64,
+  "max_epochs_per_stage": 30,
+  "early_stopping_patience": 3,
+  "deadline_minutes": 30.0,
+  "checkpoint_every_batches": 50,
+  "num_workers": 2,
+  "pin_memory": true,
+  "automatic_mixed_precision": true,
+  "seed": 42,
+  "deterministic_algorithms": true,
+  "device": "cuda",
+  "gpu": {
+    "cuda_available": true,
+    "name": "Tesla T4",
+    "total_vram_bytes": 15637086208,
+    "device_index": 0,
+    "free_vram_bytes": 15527116800,
+    "total_vram_gib": 14.56317138671875,
+    "free_vram_gib": 14.46075439453125
+  },
+  "test_csv_used": false
+}

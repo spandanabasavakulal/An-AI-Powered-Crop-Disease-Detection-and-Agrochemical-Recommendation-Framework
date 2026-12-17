@@ -1,0 +1,26 @@
+.venv/
+venv/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+backend/.env
+frontend/node_modules/
+frontend/dist/
+*.sqlite3
+*.db
+model/*.pt
+model/*.pth
+datasets/plantvillage/
+datasets/plantdoc/
+# Large training bundles
+remote_training/*.zip
+
+# Python environment
+.venv/
+__pycache__/
+*.pyc
+
+# Environment variables
+.env
