@@ -52,7 +52,11 @@ Open the local URL printed by Vite (normally `http://localhost:5173`). Use `npm.
 
 ## Current scope
 
-The only API route is `GET /api/health`. Prediction, model loading, disease labels, recommendations, and dataset evaluation have not been implemented. PlantVillage has been downloaded and prepared into reproducible splits; no disease model has been trained yet.
+The API provides `GET /api/health` and `POST /api/predict`. The prediction route loads the existing EfficientNet-B0 checkpoint and applies input validation and a configurable confidence review threshold. Agrochemical recommendations and treatment guidance are not implemented.
+
+## Prediction validation
+
+`POST /api/predict` accepts JPG, PNG, and WEBP uploads up to 10 MB. Images must be at least 32 × 32 pixels and no larger than 40 million pixels. The initial review threshold is 60%, configurable with the `AGRODISEASE_CONFIDENCE_THRESHOLD_PERCENT` environment variable (range 0–100). Below threshold, the response status is `uncertain_prediction` and `predicted_disease` is `null`; the top three model outputs remain available for review. Returned confidence values are model scores, not calibrated probabilities.
 
 ## PlantVillage split preparation
 

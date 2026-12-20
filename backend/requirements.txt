@@ -12,3 +12,8 @@ pytest
 scikit-learn
 matplotlib
 python-multipart
+langgraph
+langchain
+langchain-google-genai
+google-genai
+python-dotenv
