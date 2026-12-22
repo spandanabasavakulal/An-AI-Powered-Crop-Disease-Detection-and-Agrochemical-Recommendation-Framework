@@ -1,0 +1,365 @@
+"""Deterministic Treatment Retrieval Service backed by SQLite and SQLAlchemy."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, joinedload, selectinload
+
+from backend.app.database.connection import SessionLocal
+from backend.app.database.models import (
+    ApprovedUsage,
+    Crop,
+    Disease,
+    EvidenceSource,
+    Treatment,
+    TreatmentEvidence,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class EvidenceSourceRecord:
+    """Serialized evidence source metadata."""
+
+    title: str
+    source_organization: str
+    source_url: str
+    evidence_category: Literal["official_regulatory", "scientific_research"]
+    publication_date: str | None
+    verification_status: str
+
+
+@dataclass(frozen=True)
+class ApprovedAgrochemicalUsageRecord:
+    """Official regulatory/product-label agrochemical usage record."""
+
+    active_ingredient: str
+    chemical_class: str | None
+    mode_of_action: str | None
+    jurisdiction: str
+    label_registration_number: str
+    dosage_instruction: str | None
+    pre_harvest_interval_days: int | None
+    verification_status: str
+    evidence_source: EvidenceSourceRecord
+
+
+@dataclass(frozen=True)
+class ResearchTreatmentRecord:
+    """Supporting research or cultural treatment record (not pesticide authorization)."""
+
+    title: str
+    treatment_type: str
+    summary: str
+    verification_status: str
+    evidence_sources: list[EvidenceSourceRecord] = field(default_factory=list)
+    is_regulatory_authorization: bool = False
+
+
+@dataclass(frozen=True)
+class TreatmentRetrievalResult:
+    """Structured retrieval result distinguishing official regulatory vs. research evidence."""
+
+    crop_name: str
+    disease_name: str
+    is_verified: bool
+    verification_status: Literal["verified", "unavailable"]
+    message: str
+    official_regulatory_usages: list[ApprovedAgrochemicalUsageRecord] = field(
+        default_factory=list
+    )
+    supporting_research_treatments: list[ResearchTreatmentRecord] = field(
+        default_factory=list
+    )
+    error: str | None = None
+
+
+def _is_verified_status(status: str | None) -> bool:
+    return isinstance(status, str) and status.strip().lower() == "verified"
+
+
+def _is_non_empty(value: str | None) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _serialize_source(source: EvidenceSource) -> EvidenceSourceRecord:
+    return EvidenceSourceRecord(
+        title=source.title,
+        source_organization=source.source_organization,
+        source_url=source.source_url,
+        evidence_category=source.evidence_category,  # type: ignore[arg-type]
+        publication_date=source.publication_date.isoformat() if source.publication_date else None,
+        verification_status=source.verification_status,
+    )
+
+
+def _is_valid_official_usage(usage: ApprovedUsage) -> bool:
+    """Verify official regulatory source, verification statuses, and required label fields."""
+    if not _is_verified_status(usage.verification_status):
+        return False
+    if not _is_non_empty(usage.jurisdiction):
+        return False
+    if not _is_non_empty(usage.label_registration_number):
+        return False
+
+    chem = usage.agrochemical
+    if chem is None or not _is_non_empty(chem.active_ingredient):
+        return False
+
+    source = usage.evidence_source
+    if source is None:
+        return False
+    if source.evidence_category != "official_regulatory":
+        return False
+    if not _is_verified_status(source.verification_status):
+        return False
+    if not _is_non_empty(source.source_organization) or not _is_non_empty(source.source_url):
+        return False
+
+    return True
+
+
+class TreatmentRetrievalService:
+    """Retrieves verified official label usages and supporting research treatments from SQLite."""
+
+    def __init__(self, session_factory: Callable[[], Session] = SessionLocal) -> None:
+        self._session_factory = session_factory
+
+    def retrieve_treatments(
+        self,
+        *,
+        crop_name: str,
+        disease_name: str,
+        session: Session | None = None,
+    ) -> TreatmentRetrievalResult:
+        """Retrieve treatment and approved agrochemical evidence for a crop and disease."""
+        if not _is_non_empty(crop_name) or not _is_non_empty(disease_name):
+            return TreatmentRetrievalResult(
+                crop_name=crop_name.strip() if isinstance(crop_name, str) else "",
+                disease_name=disease_name.strip() if isinstance(disease_name, str) else "",
+                is_verified=False,
+                verification_status="unavailable",
+                message="Verified treatment information is unavailable without valid crop and disease names.",
+                error="Invalid crop_name or disease_name.",
+            )
+
+        normalized_crop = crop_name.strip()
+        normalized_disease = disease_name.strip()
+
+        if session is not None:
+            return self._retrieve_with_session(session, normalized_crop, normalized_disease)
+
+        try:
+            with self._session_factory() as db_session:
+                return self._retrieve_with_session(db_session, normalized_crop, normalized_disease)
+        except SQLAlchemyError as exc:
+            logger.warning("Database error during treatment retrieval: %s", type(exc).__name__)
+            return TreatmentRetrievalResult(
+                crop_name=normalized_crop,
+                disease_name=normalized_disease,
+                is_verified=False,
+                verification_status="unavailable",
+                message="Verified treatment information is temporarily unavailable due to a database error.",
+                error="Database retrieval failed.",
+            )
+        except Exception as exc:
+            logger.warning("Unexpected error during treatment retrieval: %s", type(exc).__name__)
+            return TreatmentRetrievalResult(
+                crop_name=normalized_crop,
+                disease_name=normalized_disease,
+                is_verified=False,
+                verification_status="unavailable",
+                message="Verified treatment information is temporarily unavailable.",
+                error="Database retrieval failed.",
+            )
+
+    def _retrieve_with_session(
+        self,
+        db_session: Session,
+        crop_name: str,
+        disease_name: str,
+    ) -> TreatmentRetrievalResult:
+        try:
+            crops = db_session.scalars(
+                select(Crop)
+                .where(func.lower(Crop.name) == crop_name.lower())
+                .order_by(Crop.id.asc())
+            ).all()
+            if not crops:
+                return TreatmentRetrievalResult(
+                    crop_name=crop_name,
+                    disease_name=disease_name,
+                    is_verified=False,
+                    verification_status="unavailable",
+                    message="Verified treatment information is unavailable for this crop and disease.",
+                )
+
+            crop_ids = [c.id for c in crops]
+            diseases = db_session.scalars(
+                select(Disease)
+                .where(
+                    Disease.crop_id.in_(crop_ids),
+                    func.lower(Disease.name) == disease_name.lower(),
+                )
+                .order_by(Disease.id.asc())
+            ).all()
+            if not diseases:
+                return TreatmentRetrievalResult(
+                    crop_name=crop_name,
+                    disease_name=disease_name,
+                    is_verified=False,
+                    verification_status="unavailable",
+                    message="Verified treatment information is unavailable for this crop and disease.",
+                )
+
+            disease_ids = [d.id for d in diseases]
+
+            raw_usages = db_session.scalars(
+                select(ApprovedUsage)
+                .options(
+                    joinedload(ApprovedUsage.agrochemical),
+                    joinedload(ApprovedUsage.evidence_source),
+                )
+                .where(
+                    ApprovedUsage.crop_id.in_(crop_ids),
+                    ApprovedUsage.disease_id.in_(disease_ids),
+                )
+                .order_by(ApprovedUsage.id.asc())
+            ).all()
+
+            official_usages: list[ApprovedAgrochemicalUsageRecord] = []
+            seen_usage_keys: set[tuple[str, str, str]] = set()
+            for usage in raw_usages:
+                if not _is_valid_official_usage(usage):
+                    continue
+                dedupe_key = (
+                    usage.agrochemical.active_ingredient.strip().lower(),
+                    usage.jurisdiction.strip().lower(),
+                    (usage.label_registration_number or "").strip().lower(),
+                )
+                if dedupe_key in seen_usage_keys:
+                    continue
+                seen_usage_keys.add(dedupe_key)
+                official_usages.append(
+                    ApprovedAgrochemicalUsageRecord(
+                        active_ingredient=usage.agrochemical.active_ingredient,
+                        chemical_class=usage.agrochemical.chemical_class,
+                        mode_of_action=usage.agrochemical.mode_of_action,
+                        jurisdiction=usage.jurisdiction,
+                        label_registration_number=usage.label_registration_number or "",
+                        dosage_instruction=usage.dosage_instruction,
+                        pre_harvest_interval_days=usage.pre_harvest_interval_days,
+                        verification_status="verified",
+                        evidence_source=_serialize_source(usage.evidence_source),
+                    )
+                )
+
+            raw_treatments = db_session.scalars(
+                select(Treatment)
+                .options(
+                    selectinload(Treatment.evidence_links).joinedload(
+                        TreatmentEvidence.evidence_source
+                    )
+                )
+                .where(Treatment.disease_id.in_(disease_ids))
+                .order_by(Treatment.id.asc())
+            ).all()
+
+            research_treatments: list[ResearchTreatmentRecord] = []
+            seen_treatment_titles: set[str] = set()
+            for treatment in raw_treatments:
+                if not _is_verified_status(treatment.verification_status):
+                    continue
+                research_sources: list[EvidenceSourceRecord] = []
+                for link in treatment.evidence_links:
+                    src = link.evidence_source
+                    if (
+                        src is not None
+                        and src.evidence_category == "scientific_research"
+                        and _is_verified_status(link.verification_status)
+                        and _is_verified_status(src.verification_status)
+                        and _is_non_empty(src.source_organization)
+                        and _is_non_empty(src.source_url)
+                    ):
+                        research_sources.append(_serialize_source(src))
+
+                if not research_sources:
+                    continue
+
+                title_key = treatment.title.strip().lower()
+                if title_key in seen_treatment_titles:
+                    continue
+                seen_treatment_titles.add(title_key)
+                research_treatments.append(
+                    ResearchTreatmentRecord(
+                        title=treatment.title,
+                        treatment_type=treatment.treatment_type,
+                        summary=treatment.summary,
+                        verification_status="verified",
+                        evidence_sources=research_sources,
+                        is_regulatory_authorization=False,
+                    )
+                )
+
+            if official_usages:
+                return TreatmentRetrievalResult(
+                    crop_name=crop_name,
+                    disease_name=disease_name,
+                    is_verified=True,
+                    verification_status="verified",
+                    message="Verified official regulatory treatment information retrieved.",
+                    official_regulatory_usages=official_usages,
+                    supporting_research_treatments=research_treatments,
+                )
+
+            if research_treatments:
+                return TreatmentRetrievalResult(
+                    crop_name=crop_name,
+                    disease_name=disease_name,
+                    is_verified=False,
+                    verification_status="unavailable",
+                    message=(
+                        "Verified official regulatory/product-label treatment information is "
+                        "unavailable. Only supporting scientific research records were found, which "
+                        "do not authorize pesticide usage."
+                    ),
+                    official_regulatory_usages=[],
+                    supporting_research_treatments=research_treatments,
+                )
+
+            return TreatmentRetrievalResult(
+                crop_name=crop_name,
+                disease_name=disease_name,
+                is_verified=False,
+                verification_status="unavailable",
+                message="Verified treatment information is unavailable for this crop and disease.",
+                official_regulatory_usages=[],
+                supporting_research_treatments=[],
+            )
+        except SQLAlchemyError as exc:
+            logger.warning("Database error during treatment query: %s", type(exc).__name__)
+            return TreatmentRetrievalResult(
+                crop_name=crop_name,
+                disease_name=disease_name,
+                is_verified=False,
+                verification_status="unavailable",
+                message="Verified treatment information is temporarily unavailable due to a database error.",
+                error="Database retrieval failed.",
+            )
+        except Exception as exc:
+            logger.warning("Unexpected error during treatment query: %s", type(exc).__name__)
+            return TreatmentRetrievalResult(
+                crop_name=crop_name,
+                disease_name=disease_name,
+                is_verified=False,
+                verification_status="unavailable",
+                message="Verified treatment information is temporarily unavailable.",
+                error="Database retrieval failed.",
+            )
