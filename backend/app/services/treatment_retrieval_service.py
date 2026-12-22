@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from datetime import date, datetime
+from typing import Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -40,15 +41,22 @@ class EvidenceSourceRecord:
 class ApprovedAgrochemicalUsageRecord:
     """Official regulatory/product-label agrochemical usage record."""
 
+    crop_name: str
+    disease_name: str
     active_ingredient: str
     chemical_class: str | None
     mode_of_action: str | None
+    formulation: str | None
     jurisdiction: str
     label_registration_number: str
+    label_reference: str | None
     dosage_instruction: str | None
+    application_method: str | None
     pre_harvest_interval_days: int | None
     verification_status: str
     evidence_source: EvidenceSourceRecord
+    last_verified_at: datetime | None = None
+    valid_until: date | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +97,12 @@ def _is_non_empty(value: str | None) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _is_valid_optional_phi(phi: int | None) -> bool:
+    if phi is None:
+        return True
+    return not isinstance(phi, bool) and isinstance(phi, int) and phi >= 0
+
+
 def _serialize_source(source: EvidenceSource) -> EvidenceSourceRecord:
     return EvidenceSourceRecord(
         title=source.title,
@@ -100,13 +114,26 @@ def _serialize_source(source: EvidenceSource) -> EvidenceSourceRecord:
     )
 
 
-def _is_valid_official_usage(usage: ApprovedUsage) -> bool:
-    """Verify official regulatory source, verification statuses, and required label fields."""
+def _is_valid_official_usage(usage: ApprovedUsage, *, today: date | None = None) -> bool:
+    """Verify official regulatory source, verification statuses, validity, and required label fields."""
     if not _is_verified_status(usage.verification_status):
+        return False
+
+    current_date = today or date.today()
+    if usage.valid_until is not None and usage.valid_until < current_date:
+        return False
+
+    if not _is_non_empty(usage.formulation):
         return False
     if not _is_non_empty(usage.jurisdiction):
         return False
     if not _is_non_empty(usage.label_registration_number):
+        return False
+    if not _is_non_empty(usage.dosage_instruction):
+        return False
+    if not _is_non_empty(usage.application_method):
+        return False
+    if not _is_valid_optional_phi(usage.pre_harvest_interval_days):
         return False
 
     chem = usage.agrochemical
@@ -201,7 +228,8 @@ class TreatmentRetrievalService:
                     message="Verified treatment information is unavailable for this crop and disease.",
                 )
 
-            crop_ids = [c.id for c in crops]
+            crop_by_id = {c.id: c.name for c in crops}
+            crop_ids = list(crop_by_id.keys())
             diseases = db_session.scalars(
                 select(Disease)
                 .where(
@@ -219,7 +247,8 @@ class TreatmentRetrievalService:
                     message="Verified treatment information is unavailable for this crop and disease.",
                 )
 
-            disease_ids = [d.id for d in diseases]
+            disease_by_id = {d.id: d.name for d in diseases}
+            disease_ids = list(disease_by_id.keys())
 
             raw_usages = db_session.scalars(
                 select(ApprovedUsage)
@@ -235,12 +264,14 @@ class TreatmentRetrievalService:
             ).all()
 
             official_usages: list[ApprovedAgrochemicalUsageRecord] = []
-            seen_usage_keys: set[tuple[str, str, str]] = set()
+            seen_usage_keys: set[tuple[str, str, str, str]] = set()
+            today = date.today()
             for usage in raw_usages:
-                if not _is_valid_official_usage(usage):
+                if not _is_valid_official_usage(usage, today=today):
                     continue
                 dedupe_key = (
                     usage.agrochemical.active_ingredient.strip().lower(),
+                    (usage.formulation or "").strip().lower(),
                     usage.jurisdiction.strip().lower(),
                     (usage.label_registration_number or "").strip().lower(),
                 )
@@ -249,15 +280,22 @@ class TreatmentRetrievalService:
                 seen_usage_keys.add(dedupe_key)
                 official_usages.append(
                     ApprovedAgrochemicalUsageRecord(
+                        crop_name=crop_by_id.get(usage.crop_id, crop_name),
+                        disease_name=disease_by_id.get(usage.disease_id, disease_name),
                         active_ingredient=usage.agrochemical.active_ingredient,
                         chemical_class=usage.agrochemical.chemical_class,
                         mode_of_action=usage.agrochemical.mode_of_action,
+                        formulation=usage.formulation,
                         jurisdiction=usage.jurisdiction,
                         label_registration_number=usage.label_registration_number or "",
+                        label_reference=usage.label_reference,
                         dosage_instruction=usage.dosage_instruction,
+                        application_method=usage.application_method,
                         pre_harvest_interval_days=usage.pre_harvest_interval_days,
                         verification_status="verified",
                         evidence_source=_serialize_source(usage.evidence_source),
+                        last_verified_at=usage.last_verified_at or usage.verified_at,
+                        valid_until=usage.valid_until,
                     )
                 )
 

@@ -64,8 +64,12 @@ def test_reliable_disease_with_verified_treatment(session_factory):
                 disease_id=disease.id,
                 agrochemical_id=chem.id,
                 evidence_source_id=source.id,
+                formulation="23% SC",
                 jurisdiction="TEST-NAT",
                 label_registration_number="REG-100",
+                dosage_instruction="1 ml per liter",
+                application_method="Foliar spray",
+                pre_harvest_interval_days=None,
                 verification_status="verified",
                 verified_at=now,
             )
@@ -87,7 +91,9 @@ def test_reliable_disease_with_verified_treatment(session_factory):
     assert len(result.official_regulatory_usages) == 1
     usage = result.official_regulatory_usages[0]
     assert usage.active_ingredient == "Azoxystrobin"
-    assert usage.dosage_instruction is None
+    assert usage.formulation == "23% SC"
+    assert usage.dosage_instruction == "1 ml per liter"
+    assert usage.application_method == "Foliar spray"
     assert usage.pre_harvest_interval_days is None
     assert usage.evidence_source.source_organization == "Central Insecticides Board"
     assert usage.evidence_source.verification_status == "verified"

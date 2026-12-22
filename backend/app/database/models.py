@@ -4,10 +4,29 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
-from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.app.database.connection import Base
+
+VERIFICATION_STATUS_VALUES = (
+    "unverified",
+    "pending_review",
+    "verified",
+    "rejected",
+    "expired",
+)
+_VERIFICATION_STATUS_SQL = ", ".join(f"'{s}'" for s in VERIFICATION_STATUS_VALUES)
 
 
 def _utcnow() -> datetime:
@@ -40,6 +59,7 @@ class Disease(Base):
     __tablename__ = "diseases"
     __table_args__ = (
         UniqueConstraint("crop_id", "name", name="uq_disease_crop_name"),
+        UniqueConstraint("crop_id", "id", name="uq_disease_crop_id_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -61,7 +81,10 @@ class Disease(Base):
         back_populates="disease", cascade="all, delete-orphan"
     )
     approved_usages: Mapped[list["ApprovedUsage"]] = relationship(
-        back_populates="disease", cascade="all, delete-orphan"
+        back_populates="disease",
+        cascade="all, delete-orphan",
+        foreign_keys="[ApprovedUsage.disease_id]",
+        overlaps="crop,approved_usages",
     )
 
 
@@ -71,6 +94,10 @@ class Treatment(Base):
     __tablename__ = "treatments"
     __table_args__ = (
         UniqueConstraint("disease_id", "title", name="uq_treatment_disease_title"),
+        CheckConstraint(
+            f"verification_status IN ({_VERIFICATION_STATUS_SQL})",
+            name="ck_treatment_verification_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -125,6 +152,10 @@ class EvidenceSource(Base):
             "evidence_category IN ('official_regulatory', 'scientific_research')",
             name="ck_evidence_source_category",
         ),
+        CheckConstraint(
+            f"verification_status IN ({_VERIFICATION_STATUS_SQL})",
+            name="ck_evidence_source_verification_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -156,12 +187,33 @@ class ApprovedUsage(Base):
 
     __tablename__ = "approved_usages"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["crop_id", "disease_id"],
+            ["diseases.crop_id", "diseases.id"],
+            ondelete="CASCADE",
+            name="fk_approved_usage_disease_crop",
+        ),
         UniqueConstraint(
             "crop_id",
             "disease_id",
             "agrochemical_id",
             "jurisdiction",
-            name="uq_approved_usage_crop_disease_chem_jurisdiction",
+            "label_registration_number",
+            "formulation",
+            name="uq_approved_usage_product_registration",
+        ),
+        CheckConstraint(
+            "pre_harvest_interval_days IS NULL OR pre_harvest_interval_days >= 0",
+            name="ck_approved_usage_phi_non_negative",
+        ),
+        CheckConstraint(
+            f"verification_status IN ({_VERIFICATION_STATUS_SQL})",
+            name="ck_approved_usage_verification_status",
+        ),
+        CheckConstraint(
+            "verification_status != 'verified' OR "
+            "(dosage_instruction IS NOT NULL AND trim(dosage_instruction) != '')",
+            name="ck_approved_usage_verified_requires_dosage",
         ),
     )
 
@@ -178,9 +230,12 @@ class ApprovedUsage(Base):
     evidence_source_id: Mapped[int] = mapped_column(
         ForeignKey("evidence_sources.id", ondelete="RESTRICT"), nullable=False
     )
+    formulation: Mapped[str | None] = mapped_column(String(120), nullable=True)
     jurisdiction: Mapped[str] = mapped_column(String(80), nullable=False)
     label_registration_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    label_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
     dosage_instruction: Mapped[str | None] = mapped_column(Text, nullable=True)
+    application_method: Mapped[str | None] = mapped_column(String(160), nullable=True)
     pre_harvest_interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     verification_status: Mapped[str] = mapped_column(
         String(32), default="unverified", nullable=False
@@ -191,9 +246,20 @@ class ApprovedUsage(Base):
     verified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    last_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
 
-    crop: Mapped["Crop"] = relationship(back_populates="approved_usages")
-    disease: Mapped["Disease"] = relationship(back_populates="approved_usages")
+    crop: Mapped["Crop"] = relationship(
+        back_populates="approved_usages",
+        overlaps="disease,approved_usages",
+    )
+    disease: Mapped["Disease"] = relationship(
+        back_populates="approved_usages",
+        foreign_keys=[disease_id],
+        overlaps="crop,approved_usages",
+    )
     agrochemical: Mapped["Agrochemical"] = relationship(back_populates="approved_usages")
     evidence_source: Mapped["EvidenceSource"] = relationship(back_populates="approved_usages")
 
@@ -204,6 +270,10 @@ class TreatmentEvidence(Base):
     __tablename__ = "treatment_evidence"
     __table_args__ = (
         UniqueConstraint("treatment_id", "evidence_source_id", name="uq_treatment_evidence_pair"),
+        CheckConstraint(
+            f"verification_status IN ({_VERIFICATION_STATUS_SQL})",
+            name="ck_treatment_evidence_verification_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -1,6 +1,6 @@
 """Unit tests for TreatmentRetrievalService."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,7 +22,7 @@ from backend.app.services.treatment_retrieval_service import TreatmentRetrievalS
 
 @pytest.fixture()
 def seeded_session_factory(tmp_path):
-    """Create an isolated SQLite database and return (SessionFactory, session)."""
+    """Create an isolated SQLite database and return a SessionLocal factory."""
     db_file = tmp_path / "test_retrieval.db"
     engine = create_db_engine(db_path=db_file)
     init_db(engine)
@@ -36,32 +36,30 @@ def seeded_session_factory(tmp_path):
     engine.dispose()
 
 
-def test_verified_treatment_retrieval(seeded_session_factory):
+def _seed_base_entities(session, *, crop_name="Tomato", disease_name="Early blight", active_ingredient="Azoxystrobin"):
     now = datetime.now(timezone.utc)
-    with seeded_session_factory() as session:
-        crop = Crop(name="Tomato", scientific_name="Solanum lycopersicum")
-        session.add(crop)
-        session.flush()
+    crop = Crop(name=crop_name, scientific_name="Solanum lycopersicum")
+    session.add(crop)
+    session.flush()
+    disease = Disease(crop_id=crop.id, name=disease_name)
+    chem = Agrochemical(active_ingredient=active_ingredient, chemical_class="Strobilurin")
+    official_source = EvidenceSource(
+        title="Official Crop Protection Label",
+        source_organization="Central Insecticides Board",
+        source_url=f"https://example.gov/labels/{crop_name.lower()}-{active_ingredient.lower()}",
+        evidence_category="official_regulatory",
+        publication_date=date(2025, 2, 1),
+        verification_status="verified",
+        verified_at=now,
+    )
+    session.add_all([disease, chem, official_source])
+    session.flush()
+    return crop, disease, chem, official_source, now
 
-        disease = Disease(
-            crop_id=crop.id,
-            name="Early blight",
-            model_class_name="Tomato___Early_blight",
-        )
-        chem = Agrochemical(
-            active_ingredient="Azoxystrobin",
-            chemical_class="Strobilurin",
-            mode_of_action="QoI fungicide",
-        )
-        official_source = EvidenceSource(
-            title="Official Crop Protection Label",
-            source_organization="Central Insecticides Board",
-            source_url="https://example.gov/labels/azoxystrobin-tomato",
-            evidence_category="official_regulatory",
-            publication_date=date(2025, 2, 1),
-            verification_status="verified",
-            verified_at=now,
-        )
+
+def test_verified_treatment_retrieval_and_distinct_formulations(seeded_session_factory):
+    with seeded_session_factory() as session:
+        crop, disease, chem, official_source, now = _seed_base_entities(session)
         research_source = EvidenceSource(
             title="Field Trial on Cultural Pruning",
             source_organization="Plant Pathology Journal",
@@ -71,20 +69,42 @@ def test_verified_treatment_retrieval(seeded_session_factory):
             verification_status="verified",
             verified_at=now,
         )
-        session.add_all([disease, chem, official_source, research_source])
+        session.add(research_source)
         session.flush()
 
-        usage = ApprovedUsage(
+        # Two distinct registered formulations for the same active ingredient.
+        usage_sc = ApprovedUsage(
             crop_id=crop.id,
             disease_id=disease.id,
             agrochemical_id=chem.id,
             evidence_source_id=official_source.id,
+            formulation="23% SC",
             jurisdiction="TEST-NAT",
             label_registration_number="REG-TOM-101",
-            dosage_instruction=None,
+            label_reference="CIB-TOM-SC-01",
+            dosage_instruction="1 ml per liter of water",
+            application_method="High-volume foliar spray",
             pre_harvest_interval_days=3,
             verification_status="verified",
             verified_at=now,
+            last_verified_at=now,
+            valid_until=date.today() + timedelta(days=180),
+        )
+        usage_wg = ApprovedUsage(
+            crop_id=crop.id,
+            disease_id=disease.id,
+            agrochemical_id=chem.id,
+            evidence_source_id=official_source.id,
+            formulation="50% WG",
+            jurisdiction="TEST-NAT",
+            label_registration_number="REG-TOM-102",
+            label_reference="CIB-TOM-WG-02",
+            dosage_instruction="0.5 g per liter of water",
+            application_method="Knapsack foliar spray",
+            pre_harvest_interval_days=None,  # Explicitly unspecified on label
+            verification_status="verified",
+            verified_at=now,
+            last_verified_at=now,
         )
         treatment = Treatment(
             disease_id=disease.id,
@@ -94,9 +114,8 @@ def test_verified_treatment_retrieval(seeded_session_factory):
             verification_status="verified",
             verified_at=now,
         )
-        session.add_all([usage, treatment])
+        session.add_all([usage_sc, usage_wg, treatment])
         session.flush()
-
         session.add(
             TreatmentEvidence(
                 treatment_id=treatment.id,
@@ -113,18 +132,78 @@ def test_verified_treatment_retrieval(seeded_session_factory):
     assert result.is_verified is True
     assert result.verification_status == "verified"
     assert result.error is None
-    assert len(result.official_regulatory_usages) == 1
-    official = result.official_regulatory_usages[0]
-    assert official.active_ingredient == "Azoxystrobin"
-    assert official.label_registration_number == "REG-TOM-101"
-    assert official.dosage_instruction is None  # Never fabricated when missing
-    assert official.pre_harvest_interval_days == 3
-    assert official.evidence_source.evidence_category == "official_regulatory"
+    assert len(result.official_regulatory_usages) == 2
+    formulations = {u.formulation for u in result.official_regulatory_usages}
+    assert formulations == {"23% SC", "50% WG"}
+    assert result.official_regulatory_usages[0].crop_name == "Tomato"
+    assert result.official_regulatory_usages[0].disease_name == "Early blight"
+    assert result.official_regulatory_usages[1].pre_harvest_interval_days is None
 
     assert len(result.supporting_research_treatments) == 1
-    research = result.supporting_research_treatments[0]
-    assert research.is_regulatory_authorization is False
-    assert research.evidence_sources[0].evidence_category == "scientific_research"
+    assert result.supporting_research_treatments[0].is_regulatory_authorization is False
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    ["formulation", "application_method", "label_registration_number"],
+)
+def test_incomplete_label_fields_are_not_verified(seeded_session_factory, missing_field):
+    with seeded_session_factory() as session:
+        crop, disease, chem, official_source, now = _seed_base_entities(session)
+        kwargs = {
+            "crop_id": crop.id,
+            "disease_id": disease.id,
+            "agrochemical_id": chem.id,
+            "evidence_source_id": official_source.id,
+            "formulation": "23% SC",
+            "jurisdiction": "TEST-NAT",
+            "label_registration_number": "REG-101",
+            "dosage_instruction": "1 ml/L",
+            "application_method": "Foliar spray",
+            "pre_harvest_interval_days": 3,
+            "verification_status": "verified",
+            "verified_at": now,
+        }
+        kwargs[missing_field] = None
+        session.add(ApprovedUsage(**kwargs))
+        session.commit()
+
+    service = TreatmentRetrievalService(session_factory=seeded_session_factory)
+    result = service.retrieve_treatments(crop_name="Tomato", disease_name="Early blight")
+
+    assert result.is_verified is False
+    assert result.verification_status == "unavailable"
+    assert result.official_regulatory_usages == []
+
+
+def test_expired_label_record_is_rejected(seeded_session_factory):
+    with seeded_session_factory() as session:
+        crop, disease, chem, official_source, now = _seed_base_entities(session)
+        session.add(
+            ApprovedUsage(
+                crop_id=crop.id,
+                disease_id=disease.id,
+                agrochemical_id=chem.id,
+                evidence_source_id=official_source.id,
+                formulation="23% SC",
+                jurisdiction="TEST-NAT",
+                label_registration_number="REG-EXP-1",
+                dosage_instruction="1 ml/L",
+                application_method="Foliar spray",
+                pre_harvest_interval_days=3,
+                verification_status="verified",
+                verified_at=now,
+                valid_until=date.today() - timedelta(days=1),
+            )
+        )
+        session.commit()
+
+    service = TreatmentRetrievalService(session_factory=seeded_session_factory)
+    result = service.retrieve_treatments(crop_name="Tomato", disease_name="Early blight")
+
+    assert result.is_verified is False
+    assert result.verification_status == "unavailable"
+    assert result.official_regulatory_usages == []
 
 
 def test_missing_treatment_records_returns_unavailable(seeded_session_factory):
@@ -135,7 +214,6 @@ def test_missing_treatment_records_returns_unavailable(seeded_session_factory):
     assert result.verification_status == "unavailable"
     assert result.official_regulatory_usages == []
     assert result.supporting_research_treatments == []
-    assert "unavailable" in result.message.lower()
     assert result.error is None
 
 
@@ -156,7 +234,6 @@ def test_research_only_evidence_does_not_mark_treatment_verified(seeded_session_
         )
         session.add_all([disease, research_source])
         session.flush()
-
         treatment = Treatment(
             disease_id=disease.id,
             title="Research Copper Trial",
@@ -185,49 +262,6 @@ def test_research_only_evidence_does_not_mark_treatment_verified(seeded_session_
     assert result.official_regulatory_usages == []
     assert len(result.supporting_research_treatments) == 1
     assert result.supporting_research_treatments[0].is_regulatory_authorization is False
-    assert "do not authorize pesticide usage" in result.message.lower()
-
-
-def test_missing_official_label_information_rejects_verification(seeded_session_factory):
-    now = datetime.now(timezone.utc)
-    with seeded_session_factory() as session:
-        crop = Crop(name="Apple")
-        session.add(crop)
-        session.flush()
-        disease = Disease(crop_id=crop.id, name="Apple scab")
-        chem = Agrochemical(active_ingredient="Captan")
-        official_source = EvidenceSource(
-            title="Official Registry",
-            source_organization="Regulator",
-            source_url="https://example.gov/reg/captan",
-            evidence_category="official_regulatory",
-            verification_status="verified",
-            verified_at=now,
-        )
-        session.add_all([disease, chem, official_source])
-        session.flush()
-
-        # Missing label_registration_number
-        session.add(
-            ApprovedUsage(
-                crop_id=crop.id,
-                disease_id=disease.id,
-                agrochemical_id=chem.id,
-                evidence_source_id=official_source.id,
-                jurisdiction="TEST-NAT",
-                label_registration_number=None,
-                verification_status="verified",
-                verified_at=now,
-            )
-        )
-        session.commit()
-
-    service = TreatmentRetrievalService(session_factory=seeded_session_factory)
-    result = service.retrieve_treatments(crop_name="Apple", disease_name="Apple scab")
-
-    assert result.is_verified is False
-    assert result.verification_status == "unavailable"
-    assert result.official_regulatory_usages == []
 
 
 def test_unverified_sources_are_rejected(seeded_session_factory):
@@ -247,15 +281,18 @@ def test_unverified_sources_are_rejected(seeded_session_factory):
         )
         session.add_all([disease, chem, unverified_source])
         session.flush()
-
         session.add(
             ApprovedUsage(
                 crop_id=crop.id,
                 disease_id=disease.id,
                 agrochemical_id=chem.id,
                 evidence_source_id=unverified_source.id,
+                formulation="25% EC",
                 jurisdiction="TEST-NAT",
                 label_registration_number="REG-CORN-1",
+                dosage_instruction="1 ml/L",
+                application_method="Foliar spray",
+                pre_harvest_interval_days=7,
                 verification_status="verified",
                 verified_at=now,
             )

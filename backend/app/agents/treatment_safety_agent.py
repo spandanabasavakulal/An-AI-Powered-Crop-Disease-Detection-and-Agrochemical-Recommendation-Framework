@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
 from backend.app.agents.agrochemical_recommendation_agent import (
@@ -12,6 +13,8 @@ from backend.app.services.treatment_retrieval_service import (
     ApprovedAgrochemicalUsageRecord,
     EvidenceSourceRecord,
 )
+
+DEFAULT_MAX_VERIFICATION_AGE_DAYS = 365
 
 
 @dataclass(frozen=True)
@@ -38,8 +41,34 @@ def _is_valid_phi(phi: Any) -> bool:
     return not isinstance(phi, bool) and isinstance(phi, int) and phi >= 0
 
 
+def _coerce_date(value: date | datetime | str | None) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and value.strip():
+        return date.fromisoformat(value.strip()[:10])
+    return None
+
+
+def _coerce_utc_datetime(value: datetime | str | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        parsed = datetime.fromisoformat(value.strip())
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
 class TreatmentSafetyAgent:
     """Deterministically validates retrieved agrochemical records against official label rules."""
+
+    def __init__(self, *, max_verification_age_days: int = DEFAULT_MAX_VERIFICATION_AGE_DAYS) -> None:
+        self.max_verification_age_days = int(max_verification_age_days)
 
     def validate(
         self,
@@ -47,6 +76,7 @@ class TreatmentSafetyAgent:
         *,
         expected_crop_name: str | None = None,
         expected_disease_name: str | None = None,
+        reference_date: date | None = None,
     ) -> TreatmentSafetyResult:
         """Validate AgrochemicalRecommendationResult without calling any LLM."""
         if not isinstance(recommendation, AgrochemicalRecommendationResult):
@@ -111,6 +141,9 @@ class TreatmentSafetyAgent:
                 ],
             )
 
+        today = reference_date or date.today()
+        now_utc = datetime.combine(today, datetime.max.time(), tzinfo=timezone.utc)
+
         validated: list[ApprovedAgrochemicalUsageRecord] = []
         rejected: list[ApprovedAgrochemicalUsageRecord] = []
         reasons: list[str] = []
@@ -122,6 +155,8 @@ class TreatmentSafetyAgent:
                 usage,
                 expected_crop=target_crop,
                 expected_disease=target_disease,
+                today=today,
+                now_utc=now_utc,
             )
             if usage_errors:
                 rejected.append(usage)
@@ -159,31 +194,27 @@ class TreatmentSafetyAgent:
         *,
         expected_crop: str,
         expected_disease: str,
+        today: date,
+        now_utc: datetime,
     ) -> list[str]:
         errors: list[str] = []
-        label = usage.active_ingredient or "<unknown>"
+        label = usage.active_ingredient if _is_non_empty(usage.active_ingredient) else "<unknown>"
 
         if not _is_verified_status(usage.verification_status):
             errors.append(f"{label}: usage verification_status is not 'verified'.")
 
-        # Check optional per-record crop/disease attributes if present.
-        record_crop = getattr(usage, "crop_name", None)
-        if record_crop is not None and (
-            not isinstance(record_crop, str)
-            or record_crop.strip().lower() != expected_crop.lower()
-        ):
-            errors.append(f"{label}: record crop '{record_crop}' does not match '{expected_crop}'.")
+        if not _is_non_empty(usage.crop_name) or usage.crop_name.strip().lower() != expected_crop.lower():
+            errors.append(f"{label}: record crop '{usage.crop_name}' does not match '{expected_crop}'.")
 
-        record_disease = getattr(usage, "disease_name", None)
-        if record_disease is not None and (
-            not isinstance(record_disease, str)
-            or record_disease.strip().lower() != expected_disease.lower()
+        if (
+            not _is_non_empty(usage.disease_name)
+            or usage.disease_name.strip().lower() != expected_disease.lower()
         ):
             errors.append(
-                f"{label}: record disease '{record_disease}' does not match '{expected_disease}'."
+                f"{label}: record disease '{usage.disease_name}' does not match '{expected_disease}'."
             )
 
-        src = getattr(usage, "evidence_source", None)
+        src = usage.evidence_source
         if src is None:
             errors.append(f"{label}: missing evidence_source.")
         else:
@@ -198,20 +229,37 @@ class TreatmentSafetyAgent:
 
         if not _is_non_empty(usage.active_ingredient):
             errors.append(f"{label}: missing active_ingredient.")
+        if not _is_non_empty(usage.formulation):
+            errors.append(f"{label}: missing formulation.")
         if not _is_non_empty(usage.jurisdiction):
             errors.append(f"{label}: missing jurisdiction.")
         if not _is_non_empty(usage.label_registration_number):
             errors.append(f"{label}: missing label_registration_number.")
         if not _is_non_empty(usage.dosage_instruction):
             errors.append(f"{label}: missing dosage_instruction.")
+        if not _is_non_empty(usage.application_method):
+            errors.append(f"{label}: missing application_method.")
         if not _is_valid_phi(usage.pre_harvest_interval_days):
             errors.append(f"{label}: missing or invalid pre_harvest_interval_days.")
 
-        if hasattr(usage, "formulation") and not _is_non_empty(getattr(usage, "formulation")):
-            errors.append(f"{label}: missing formulation.")
-        if hasattr(usage, "application_method") and not _is_non_empty(
-            getattr(usage, "application_method")
-        ):
-            errors.append(f"{label}: missing application_method.")
+        try:
+            valid_until = _coerce_date(usage.valid_until)
+        except ValueError:
+            errors.append(f"{label}: invalid valid_until date format.")
+            valid_until = None
+        if valid_until is not None and valid_until < today:
+            errors.append(f"{label}: official label record expired on {valid_until.isoformat()}.")
+
+        try:
+            last_verified_at = _coerce_utc_datetime(usage.last_verified_at)
+        except ValueError:
+            errors.append(f"{label}: invalid last_verified_at timestamp.")
+            last_verified_at = None
+        if last_verified_at is not None:
+            max_age = timedelta(days=self.max_verification_age_days)
+            if now_utc - last_verified_at > max_age:
+                errors.append(
+                    f"{label}: verification timestamp is older than {self.max_verification_age_days} days."
+                )
 
         return errors

@@ -87,6 +87,119 @@ def test_foreign_key_relationships_and_enforcement(db_session):
     assert disease.created_at is not None
 
 
+def test_invalid_database_crop_disease_relationship_rejected(db_session):
+    session, _ = db_session
+    now = datetime.now(timezone.utc)
+
+    tomato = Crop(name="Tomato")
+    potato = Crop(name="Potato")
+    session.add_all([tomato, potato])
+    session.flush()
+
+    potato_disease = Disease(crop_id=potato.id, name="Late blight")
+    chem = Agrochemical(active_ingredient="Azoxystrobin")
+    source = EvidenceSource(
+        title="Official Label",
+        source_organization="Regulator",
+        source_url="https://example.gov/labels/1",
+        evidence_category="official_regulatory",
+        verification_status="verified",
+        verified_at=now,
+    )
+    session.add_all([potato_disease, chem, source])
+    session.flush()
+
+    # Composite FK (crop_id, disease_id) -> diseases(crop_id, id) must reject mismatched crop/disease.
+    mismatched_usage = ApprovedUsage(
+        crop_id=tomato.id,
+        disease_id=potato_disease.id,
+        agrochemical_id=chem.id,
+        evidence_source_id=source.id,
+        formulation="23% SC",
+        jurisdiction="TEST-NAT",
+        label_registration_number="REG-1",
+        dosage_instruction="1 ml/L",
+        application_method="Foliar spray",
+        verification_status="verified",
+        verified_at=now,
+    )
+    session.add(mismatched_usage)
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+
+def test_approved_usage_check_constraints_enforced(db_session):
+    session, _ = db_session
+    now = datetime.now(timezone.utc)
+
+    crop = Crop(name="Tomato")
+    session.add(crop)
+    session.flush()
+    disease = Disease(crop_id=crop.id, name="Early blight")
+    chem = Agrochemical(active_ingredient="Azoxystrobin")
+    source = EvidenceSource(
+        title="Official Label",
+        source_organization="Regulator",
+        source_url="https://example.gov/labels/constraints",
+        evidence_category="official_regulatory",
+        verification_status="verified",
+        verified_at=now,
+    )
+    session.add_all([disease, chem, source])
+    session.flush()
+
+    # 1. Negative PHI must be rejected.
+    session.add(
+        ApprovedUsage(
+            crop_id=crop.id,
+            disease_id=disease.id,
+            agrochemical_id=chem.id,
+            evidence_source_id=source.id,
+            jurisdiction="TEST-NAT",
+            label_registration_number="REG-NEG-PHI",
+            pre_harvest_interval_days=-1,
+            verification_status="unverified",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+    # 2. Verified status with blank/NULL dosage_instruction must be rejected.
+    session.add(
+        ApprovedUsage(
+            crop_id=crop.id,
+            disease_id=disease.id,
+            agrochemical_id=chem.id,
+            evidence_source_id=source.id,
+            jurisdiction="TEST-NAT",
+            label_registration_number="REG-BLANK-DOSAGE",
+            dosage_instruction="   ",
+            verification_status="verified",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+    # 3. Unsupported verification_status must be rejected.
+    session.add(
+        ApprovedUsage(
+            crop_id=crop.id,
+            disease_id=disease.id,
+            agrochemical_id=chem.id,
+            evidence_source_id=source.id,
+            jurisdiction="TEST-NAT",
+            label_registration_number="REG-BAD-STATUS",
+            verification_status="approved_by_ai",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+
 def test_duplicate_record_prevention(db_session):
     session, _ = db_session
 
@@ -219,10 +332,16 @@ def test_evidence_source_association_and_category_separation(db_session):
         disease_id=disease.id,
         agrochemical_id=chem.id,
         evidence_source_id=regulatory_source.id,
+        formulation="50% WP",
         jurisdiction="TEST-REG",
         label_registration_number="REG-0001",
+        dosage_instruction="2 g/L water",
+        application_method="Foliar spray",
+        pre_harvest_interval_days=14,
         verification_status="verified",
         verified_at=now,
+        last_verified_at=now,
+        valid_until=date(2028, 12, 31),
     )
     session.add_all([link, approved_usage])
     session.commit()
@@ -230,7 +349,8 @@ def test_evidence_source_association_and_category_separation(db_session):
     assert treatment.evidence_links[0].evidence_source.evidence_category == "scientific_research"
     assert approved_usage.evidence_source.evidence_category == "official_regulatory"
     assert approved_usage.agrochemical.active_ingredient == "Captan"
-    assert approved_usage.verified_at is not None
+    assert approved_usage.formulation == "50% WP"
+    assert approved_usage.last_verified_at is not None
 
     # Duplicate TreatmentEvidence pair should be prevented.
     session.add(
