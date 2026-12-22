@@ -235,12 +235,35 @@ class TreatmentSafetyAgent:
             errors.append(f"{label}: missing jurisdiction.")
         if not _is_non_empty(usage.label_registration_number):
             errors.append(f"{label}: missing label_registration_number.")
+        if not _is_non_empty(usage.label_reference):
+            errors.append(f"{label}: missing label_reference.")
         if not _is_non_empty(usage.dosage_instruction):
             errors.append(f"{label}: missing dosage_instruction.")
         if not _is_non_empty(usage.application_method):
             errors.append(f"{label}: missing application_method.")
-        if not _is_valid_phi(usage.pre_harvest_interval_days):
-            errors.append(f"{label}: missing or invalid pre_harvest_interval_days.")
+
+        phi_status = (
+            usage.pre_harvest_interval_status.strip().lower()
+            if isinstance(usage.pre_harvest_interval_status, str)
+            else ""
+        )
+        phi_days = usage.pre_harvest_interval_days
+        if phi_status == "specified":
+            if not _is_valid_phi(phi_days):
+                errors.append(f"{label}: missing or invalid pre_harvest_interval_days for 'specified' PHI.")
+        elif phi_status == "not_applicable":
+            if phi_days is not None:
+                errors.append(
+                    f"{label}: pre_harvest_interval_days must be None when pre_harvest_interval_status is 'not_applicable'."
+                )
+            elif not _is_non_empty(usage.label_reference) or src is None or src.evidence_category != "official_regulatory":
+                errors.append(
+                    f"{label}: official label evidence is required to support 'not_applicable' PHI status."
+                )
+        elif phi_status == "not_available":
+            errors.append(f"{label}: pre_harvest_interval_status is 'not_available' (incomplete safety information).")
+        else:
+            errors.append(f"{label}: invalid pre_harvest_interval_status '{usage.pre_harvest_interval_status}'.")
 
         try:
             valid_until = _coerce_date(usage.valid_until)
@@ -255,7 +278,9 @@ class TreatmentSafetyAgent:
         except ValueError:
             errors.append(f"{label}: invalid last_verified_at timestamp.")
             last_verified_at = None
-        if last_verified_at is not None:
+        if last_verified_at is None:
+            errors.append(f"{label}: missing last_verified_at timestamp.")
+        else:
             max_age = timedelta(days=self.max_verification_age_days)
             if now_utc - last_verified_at > max_age:
                 errors.append(

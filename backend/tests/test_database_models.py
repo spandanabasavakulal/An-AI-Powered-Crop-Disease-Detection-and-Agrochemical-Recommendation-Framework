@@ -183,7 +183,7 @@ def test_approved_usage_check_constraints_enforced(db_session):
         session.commit()
     session.rollback()
 
-    # 3. Unsupported verification_status must be rejected.
+    # 4. Inconsistent PHI status vs days must be rejected.
     session.add(
         ApprovedUsage(
             crop_id=crop.id,
@@ -191,8 +191,27 @@ def test_approved_usage_check_constraints_enforced(db_session):
             agrochemical_id=chem.id,
             evidence_source_id=source.id,
             jurisdiction="TEST-NAT",
-            label_registration_number="REG-BAD-STATUS",
-            verification_status="approved_by_ai",
+            label_registration_number="REG-BAD-PHI-STATUS",
+            pre_harvest_interval_status="not_applicable",
+            pre_harvest_interval_days=5,
+            verification_status="unverified",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+    # 5. Unsupported pre_harvest_interval_status must be rejected.
+    session.add(
+        ApprovedUsage(
+            crop_id=crop.id,
+            disease_id=disease.id,
+            agrochemical_id=chem.id,
+            evidence_source_id=source.id,
+            jurisdiction="TEST-NAT",
+            label_registration_number="REG-UNKNOWN-PHI-STATUS",
+            pre_harvest_interval_status="guessed",
+            verification_status="unverified",
         )
     )
     with pytest.raises(IntegrityError):
@@ -335,8 +354,10 @@ def test_evidence_source_association_and_category_separation(db_session):
         formulation="50% WP",
         jurisdiction="TEST-REG",
         label_registration_number="REG-0001",
+        label_reference="REG-REF-0001",
         dosage_instruction="2 g/L water",
         application_method="Foliar spray",
+        pre_harvest_interval_status="specified",
         pre_harvest_interval_days=14,
         verification_status="verified",
         verified_at=now,

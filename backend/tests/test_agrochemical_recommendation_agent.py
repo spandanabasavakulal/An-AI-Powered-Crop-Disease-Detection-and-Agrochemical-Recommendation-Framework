@@ -67,11 +67,14 @@ def test_reliable_disease_with_verified_treatment(session_factory):
                 formulation="23% SC",
                 jurisdiction="TEST-NAT",
                 label_registration_number="REG-100",
+                label_reference="CIB-TOM-100",
                 dosage_instruction="1 ml per liter",
                 application_method="Foliar spray",
+                pre_harvest_interval_status="not_applicable",
                 pre_harvest_interval_days=None,
                 verification_status="verified",
                 verified_at=now,
+                last_verified_at=now,
             )
         )
         session.commit()

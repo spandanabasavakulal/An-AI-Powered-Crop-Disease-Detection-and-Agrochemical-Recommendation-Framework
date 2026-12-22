@@ -28,6 +28,9 @@ VERIFICATION_STATUS_VALUES = (
 )
 _VERIFICATION_STATUS_SQL = ", ".join(f"'{s}'" for s in VERIFICATION_STATUS_VALUES)
 
+PHI_STATUS_VALUES = ("specified", "not_applicable", "not_available")
+_PHI_STATUS_SQL = ", ".join(f"'{s}'" for s in PHI_STATUS_VALUES)
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -207,6 +210,15 @@ class ApprovedUsage(Base):
             name="ck_approved_usage_phi_non_negative",
         ),
         CheckConstraint(
+            f"pre_harvest_interval_status IN ({_PHI_STATUS_SQL})",
+            name="ck_approved_usage_phi_status",
+        ),
+        CheckConstraint(
+            "(pre_harvest_interval_status = 'specified' AND pre_harvest_interval_days IS NOT NULL AND pre_harvest_interval_days >= 0) "
+            "OR (pre_harvest_interval_status IN ('not_applicable', 'not_available') AND pre_harvest_interval_days IS NULL)",
+            name="ck_approved_usage_phi_status_consistency",
+        ),
+        CheckConstraint(
             f"verification_status IN ({_VERIFICATION_STATUS_SQL})",
             name="ck_approved_usage_verification_status",
         ),
@@ -236,6 +248,9 @@ class ApprovedUsage(Base):
     label_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
     dosage_instruction: Mapped[str | None] = mapped_column(Text, nullable=True)
     application_method: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    pre_harvest_interval_status: Mapped[str] = mapped_column(
+        String(32), default="not_available", nullable=False
+    )
     pre_harvest_interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     verification_status: Mapped[str] = mapped_column(
         String(32), default="unverified", nullable=False

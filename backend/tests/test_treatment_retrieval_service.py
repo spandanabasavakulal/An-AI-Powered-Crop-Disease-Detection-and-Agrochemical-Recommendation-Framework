@@ -84,6 +84,7 @@ def test_verified_treatment_retrieval_and_distinct_formulations(seeded_session_f
             label_reference="CIB-TOM-SC-01",
             dosage_instruction="1 ml per liter of water",
             application_method="High-volume foliar spray",
+            pre_harvest_interval_status="specified",
             pre_harvest_interval_days=3,
             verification_status="verified",
             verified_at=now,
@@ -101,7 +102,8 @@ def test_verified_treatment_retrieval_and_distinct_formulations(seeded_session_f
             label_reference="CIB-TOM-WG-02",
             dosage_instruction="0.5 g per liter of water",
             application_method="Knapsack foliar spray",
-            pre_harvest_interval_days=None,  # Explicitly unspecified on label
+            pre_harvest_interval_status="not_applicable",
+            pre_harvest_interval_days=None,
             verification_status="verified",
             verified_at=now,
             last_verified_at=now,
@@ -144,10 +146,19 @@ def test_verified_treatment_retrieval_and_distinct_formulations(seeded_session_f
 
 
 @pytest.mark.parametrize(
-    "missing_field",
-    ["formulation", "application_method", "label_registration_number"],
+    ("missing_field", "phi_status", "phi_days"),
+    [
+        ("formulation", "specified", 3),
+        ("application_method", "specified", 3),
+        ("label_registration_number", "specified", 3),
+        ("label_reference", "specified", 3),
+        ("last_verified_at", "specified", 3),
+        (None, "not_available", None),
+    ],
 )
-def test_incomplete_label_fields_are_not_verified(seeded_session_factory, missing_field):
+def test_incomplete_label_fields_are_not_verified(
+    seeded_session_factory, missing_field, phi_status, phi_days
+):
     with seeded_session_factory() as session:
         crop, disease, chem, official_source, now = _seed_base_entities(session)
         kwargs = {
@@ -158,13 +169,17 @@ def test_incomplete_label_fields_are_not_verified(seeded_session_factory, missin
             "formulation": "23% SC",
             "jurisdiction": "TEST-NAT",
             "label_registration_number": "REG-101",
+            "label_reference": "CIB-REF-101",
             "dosage_instruction": "1 ml/L",
             "application_method": "Foliar spray",
-            "pre_harvest_interval_days": 3,
+            "pre_harvest_interval_status": phi_status,
+            "pre_harvest_interval_days": phi_days,
             "verification_status": "verified",
             "verified_at": now,
+            "last_verified_at": now,
         }
-        kwargs[missing_field] = None
+        if missing_field is not None:
+            kwargs[missing_field] = None
         session.add(ApprovedUsage(**kwargs))
         session.commit()
 
@@ -188,11 +203,14 @@ def test_expired_label_record_is_rejected(seeded_session_factory):
                 formulation="23% SC",
                 jurisdiction="TEST-NAT",
                 label_registration_number="REG-EXP-1",
+                label_reference="CIB-EXP-1",
                 dosage_instruction="1 ml/L",
                 application_method="Foliar spray",
+                pre_harvest_interval_status="specified",
                 pre_harvest_interval_days=3,
                 verification_status="verified",
                 verified_at=now,
+                last_verified_at=now,
                 valid_until=date.today() - timedelta(days=1),
             )
         )
@@ -290,11 +308,14 @@ def test_unverified_sources_are_rejected(seeded_session_factory):
                 formulation="25% EC",
                 jurisdiction="TEST-NAT",
                 label_registration_number="REG-CORN-1",
+                label_reference="CIB-CORN-1",
                 dosage_instruction="1 ml/L",
                 application_method="Foliar spray",
+                pre_harvest_interval_status="specified",
                 pre_harvest_interval_days=7,
                 verification_status="verified",
                 verified_at=now,
+                last_verified_at=now,
             )
         )
         session.commit()

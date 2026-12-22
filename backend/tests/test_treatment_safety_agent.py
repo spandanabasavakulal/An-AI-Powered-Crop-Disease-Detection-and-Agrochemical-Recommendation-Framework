@@ -14,6 +14,8 @@ from backend.app.services.treatment_retrieval_service import (
     ResearchTreatmentRecord,
 )
 
+_UNSET = object()
+
 
 def _official_source(
     *,
@@ -39,13 +41,18 @@ def _valid_usage(
     formulation: str | None = "23% SC",
     dosage_instruction: str | None = "1 ml per liter of water",
     application_method: str | None = "Foliar spray",
+    pre_harvest_interval_status: str = "specified",
     pre_harvest_interval_days: int | None = 3,
     label_registration_number: str = "REG-1001",
+    label_reference: str | None = "CIB-TOM-EB-01",
     verification_status: str = "verified",
     source: EvidenceSourceRecord | None = None,
-    last_verified_at: datetime | None = None,
+    last_verified_at: datetime | None | object = _UNSET,
     valid_until: date | None = None,
 ) -> ApprovedAgrochemicalUsageRecord:
+    resolved_last_verified = (
+        datetime.now(timezone.utc) if last_verified_at is _UNSET else last_verified_at
+    )
     return ApprovedAgrochemicalUsageRecord(
         crop_name=crop_name,
         disease_name=disease_name,
@@ -55,25 +62,38 @@ def _valid_usage(
         formulation=formulation,
         jurisdiction="IN-CIBRC",
         label_registration_number=label_registration_number,
-        label_reference="CIB-TOM-EB-01",
+        label_reference=label_reference,
         dosage_instruction=dosage_instruction,
         application_method=application_method,
+        pre_harvest_interval_status=pre_harvest_interval_status,  # type: ignore[arg-type]
         pre_harvest_interval_days=pre_harvest_interval_days,
         verification_status=verification_status,
         evidence_source=source or _official_source(),
-        last_verified_at=last_verified_at or datetime.now(timezone.utc),
+        last_verified_at=resolved_last_verified,  # type: ignore[arg-type]
         valid_until=valid_until or (date.today() + timedelta(days=90)),
     )
 
 
-def test_treatment_safety_agent_approves_complete_verified_record():
+@pytest.mark.parametrize(
+    ("phi_status", "phi_days"),
+    [
+        ("specified", 3),
+        ("not_applicable", None),
+    ],
+)
+def test_treatment_safety_agent_approves_complete_verified_record(phi_status, phi_days):
     recommendation = AgrochemicalRecommendationResult(
         crop_name="Tomato",
         disease_name="Early blight",
         is_verified=True,
         verification_status="verified",
         message="Verified official regulatory treatment information retrieved.",
-        official_regulatory_usages=[_valid_usage()],
+        official_regulatory_usages=[
+            _valid_usage(
+                pre_harvest_interval_status=phi_status,
+                pre_harvest_interval_days=phi_days,
+            )
+        ],
         supporting_research_treatments=[
             ResearchTreatmentRecord(
                 title="Sanitation Study",
@@ -111,9 +131,14 @@ def test_treatment_safety_agent_approves_complete_verified_record():
         ({"application_method": ""}, "application_method"),
         ({"dosage_instruction": None}, "dosage_instruction"),
         ({"label_registration_number": ""}, "label_registration_number"),
-        ({"pre_harvest_interval_days": None}, "pre_harvest_interval_days"),
-        ({"pre_harvest_interval_days": -2}, "pre_harvest_interval_days"),
-        ({"pre_harvest_interval_days": True}, "pre_harvest_interval_days"),
+        ({"label_reference": None}, "label_reference"),
+        ({"label_reference": "  "}, "label_reference"),
+        ({"pre_harvest_interval_status": "specified", "pre_harvest_interval_days": None}, "pre_harvest_interval_days"),
+        ({"pre_harvest_interval_status": "specified", "pre_harvest_interval_days": -2}, "pre_harvest_interval_days"),
+        ({"pre_harvest_interval_status": "specified", "pre_harvest_interval_days": True}, "pre_harvest_interval_days"),
+        ({"pre_harvest_interval_status": "not_applicable", "pre_harvest_interval_days": 5}, "must be None"),
+        ({"pre_harvest_interval_status": "not_available", "pre_harvest_interval_days": None}, "not_available"),
+        ({"last_verified_at": None}, "missing last_verified_at"),
         ({"source": _official_source(source_url="")}, "organization or URL"),
         ({"valid_until": date.today() - timedelta(days=1)}, "expired"),
     ],
@@ -142,8 +167,14 @@ def test_treatment_safety_agent_rejects_incomplete_or_invalid_records(
     assert result.evidence_sources == []
 
 
-def test_treatment_safety_agent_rejects_stale_verification_timestamp():
-    stale_time = datetime.now(timezone.utc) - timedelta(days=400)
+@pytest.mark.parametrize(
+    "stale_time",
+    [
+        datetime.now(timezone.utc) - timedelta(days=400),
+        datetime.now() - timedelta(days=400),  # naive datetime from SQLite
+    ],
+)
+def test_treatment_safety_agent_rejects_stale_verification_timestamp(stale_time):
     usage = _valid_usage(last_verified_at=stale_time)
     recommendation = AgrochemicalRecommendationResult(
         crop_name="Tomato",
@@ -160,6 +191,25 @@ def test_treatment_safety_agent_rejects_stale_verification_timestamp():
     assert result.safety_status == "rejected"
     assert result.is_safe_to_present is False
     assert any("older than 365 days" in r for r in result.rejection_reasons)
+
+
+def test_treatment_safety_agent_accepts_naive_recent_verification_timestamp():
+    recent_naive = datetime.now() - timedelta(days=5)
+    usage = _valid_usage(last_verified_at=recent_naive)
+    recommendation = AgrochemicalRecommendationResult(
+        crop_name="Tomato",
+        disease_name="Early blight",
+        is_verified=True,
+        verification_status="verified",
+        message="Verified",
+        official_regulatory_usages=[usage],
+    )
+
+    agent = TreatmentSafetyAgent(max_verification_age_days=365)
+    result = agent.validate(recommendation)
+
+    assert result.safety_status == "approved"
+    assert result.is_safe_to_present is True
 
 
 def test_treatment_safety_agent_rejects_crop_or_disease_mismatch():

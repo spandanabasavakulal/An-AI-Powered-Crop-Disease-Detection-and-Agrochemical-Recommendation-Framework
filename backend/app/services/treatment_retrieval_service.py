@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from sqlalchemy import func, select
@@ -52,6 +52,7 @@ class ApprovedAgrochemicalUsageRecord:
     label_reference: str | None
     dosage_instruction: str | None
     application_method: str | None
+    pre_harvest_interval_status: Literal["specified", "not_applicable", "not_available"]
     pre_harvest_interval_days: int | None
     verification_status: str
     evidence_source: EvidenceSourceRecord
@@ -97,10 +98,24 @@ def _is_non_empty(value: str | None) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _is_valid_optional_phi(phi: int | None) -> bool:
-    if phi is None:
-        return True
-    return not isinstance(phi, bool) and isinstance(phi, int) and phi >= 0
+DEFAULT_MAX_VERIFICATION_AGE_DAYS = 365
+
+
+def _is_valid_phi_pair(status: str | None, days: int | None) -> bool:
+    if not isinstance(status, str):
+        return False
+    normalized = status.strip().lower()
+    if normalized == "specified":
+        return not isinstance(days, bool) and isinstance(days, int) and days >= 0
+    if normalized == "not_applicable":
+        return days is None
+    return False
+
+
+def _normalize_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def _serialize_source(source: EvidenceSource) -> EvidenceSourceRecord:
@@ -114,13 +129,25 @@ def _serialize_source(source: EvidenceSource) -> EvidenceSourceRecord:
     )
 
 
-def _is_valid_official_usage(usage: ApprovedUsage, *, today: date | None = None) -> bool:
-    """Verify official regulatory source, verification statuses, validity, and required label fields."""
+def _is_valid_official_usage(
+    usage: ApprovedUsage,
+    *,
+    today: date | None = None,
+    max_verification_age_days: int = DEFAULT_MAX_VERIFICATION_AGE_DAYS,
+) -> bool:
+    """Verify official regulatory source, verification statuses, freshness, and required label fields."""
     if not _is_verified_status(usage.verification_status):
         return False
 
     current_date = today or date.today()
     if usage.valid_until is not None and usage.valid_until < current_date:
+        return False
+
+    last_verified = _normalize_utc(usage.last_verified_at)
+    if last_verified is None:
+        return False
+    now_utc = datetime.combine(current_date, datetime.max.time(), tzinfo=timezone.utc)
+    if now_utc - last_verified > timedelta(days=max_verification_age_days):
         return False
 
     if not _is_non_empty(usage.formulation):
@@ -129,11 +156,13 @@ def _is_valid_official_usage(usage: ApprovedUsage, *, today: date | None = None)
         return False
     if not _is_non_empty(usage.label_registration_number):
         return False
+    if not _is_non_empty(usage.label_reference):
+        return False
     if not _is_non_empty(usage.dosage_instruction):
         return False
     if not _is_non_empty(usage.application_method):
         return False
-    if not _is_valid_optional_phi(usage.pre_harvest_interval_days):
+    if not _is_valid_phi_pair(usage.pre_harvest_interval_status, usage.pre_harvest_interval_days):
         return False
 
     chem = usage.agrochemical
@@ -156,8 +185,14 @@ def _is_valid_official_usage(usage: ApprovedUsage, *, today: date | None = None)
 class TreatmentRetrievalService:
     """Retrieves verified official label usages and supporting research treatments from SQLite."""
 
-    def __init__(self, session_factory: Callable[[], Session] = SessionLocal) -> None:
+    def __init__(
+        self,
+        session_factory: Callable[[], Session] = SessionLocal,
+        *,
+        max_verification_age_days: int = DEFAULT_MAX_VERIFICATION_AGE_DAYS,
+    ) -> None:
         self._session_factory = session_factory
+        self._max_verification_age_days = int(max_verification_age_days)
 
     def retrieve_treatments(
         self,
@@ -267,7 +302,11 @@ class TreatmentRetrievalService:
             seen_usage_keys: set[tuple[str, str, str, str]] = set()
             today = date.today()
             for usage in raw_usages:
-                if not _is_valid_official_usage(usage, today=today):
+                if not _is_valid_official_usage(
+                    usage,
+                    today=today,
+                    max_verification_age_days=self._max_verification_age_days,
+                ):
                     continue
                 dedupe_key = (
                     usage.agrochemical.active_ingredient.strip().lower(),
@@ -291,10 +330,11 @@ class TreatmentRetrievalService:
                         label_reference=usage.label_reference,
                         dosage_instruction=usage.dosage_instruction,
                         application_method=usage.application_method,
+                        pre_harvest_interval_status=usage.pre_harvest_interval_status,  # type: ignore[arg-type]
                         pre_harvest_interval_days=usage.pre_harvest_interval_days,
                         verification_status="verified",
                         evidence_source=_serialize_source(usage.evidence_source),
-                        last_verified_at=usage.last_verified_at or usage.verified_at,
+                        last_verified_at=_normalize_utc(usage.last_verified_at),
                         valid_until=usage.valid_until,
                     )
                 )
